@@ -3,7 +3,7 @@
 All notable changes to the `toolkit` plugin. Versions follow
 [Semantic Versioning](https://semver.org/); dates are YYYY-MM-DD.
 
-## [Unreleased]
+## [1.4.0] - 2026-12-08
 
 ### Added — agent-readiness: Codex as the loop driver
 
