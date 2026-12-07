@@ -8,8 +8,8 @@ phase-gated tasks). [`WORKFLOW.md`](./WORKFLOW.md) is the worked example.
 
 Read order at the start of any session: **run
 [`loop/where.sh`](loop/where.sh)` --json` first**, then exactly the files it
-lists in `.read` (RULES.md and AGENTS.md only when `CLAUDE.md` does not already
-import them — see `.loaded`), then `where.sh --context` once: the current step's
+lists in `.read` (RULES.md and AGENTS.md unless `.loaded` lists them: only
+Claude Code loads what `CLAUDE.md` imports), then `where.sh --context` once: the current step's
 full text, the tail of the active task's `LOG`, and the governing-spec sections
 the step cites.
 The oracle computes position, gate and tree state from disk, so
@@ -214,7 +214,7 @@ prompt is [`loop/PROMPT.md`](loop/PROMPT.md); the harness is
 - `<<LOOP:CONTINUE>>` — increment done, more steps remain in this phase.
 - `<<LOOP:PHASE_COMPLETE>>` — every step done **and** the phase gate passed (§6).
   The agent writes `OUTCOME.md`, **tags the milestone** (`git tag … && git push
-  --tags`), opens the next phase's task, and the loop **re-invokes** to roll into
+  --tags`; `LOOP_PUSH=0`: tag only, nothing is pushed), opens the next phase's task, and the loop **re-invokes** to roll into
   it. Tag only when the gate objectively passed — never weaken a threshold to tag.
 - `<<LOOP:DONE>>` — the whole project goal is reached: all phases done, final
   milestone tagged, everything verified. The loop **stops**.
@@ -356,7 +356,8 @@ gate) is crossed only once that sign-off is on record.
 
 Use a subagent when a side task would flood the main context with file dumps or
 search output you won't reuse, or when you want an **independent** opinion. They
-live in [`.claude/agents/`](.claude/agents/):
+live in [`.claude/agents/`](.claude/agents/); an agent without Claude subagents
+(Codex) runs them with `loop/role.sh <role>`, one at a time in the foreground:
 
 | Subagent | Use it to… | Phase |
 |----------|------------|-------|
@@ -383,7 +384,7 @@ in a fresh context before it is **pushed**.
   batched pass over `@{u}..HEAD` when 3 are waiting (`where.sh` `.unreviewed`),
   before a risky step, or at the wave/task end. It sees the batch as one change,
   which catches contradictions between documents a per-step pass cannot.
-- **Pipelined** — start the reviewer in the background as soon as the gate is
+- **Pipelined** — start the reviewer in the background (`role.sh`: foreground) as soon as the gate is
   green; write the LOG meanwhile; wait for the verdict before the commit (risky)
   or the push (batch). CRITICAL/HIGH are always fixed before the push.
 
@@ -406,7 +407,8 @@ can't collide.
 **How a `[parallel: X]` group runs** (the planner tags it; `where.sh` reports it
 as `.parallel_steps`; the group is ONE increment):
 
-1. Fan out one subagent per step, launched together. A read-only discovery step
+1. Fan out one subagent per step, launched together (without subagents: one
+   after another in this increment, PROMPT §3). A read-only discovery step
    goes to a `scout` (one area, one sourced page, nothing else written). Steps
    that only create their own new files run in the same tree; anything else gets
    its own branch in its own git worktree (§7).

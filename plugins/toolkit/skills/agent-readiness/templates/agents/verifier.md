@@ -19,8 +19,8 @@ with evidence. You do **not** modify code, tests, or thresholds to make anything
 pass — if a check fails, you report the failure verbatim.
 
 Use `RULES.md` (§Testing, acceptance gate) and `AGENTS.md` §5–§6 to
-know which check applies. If `CLAUDE.md` already loads these files (inline or
-via an `@` import), they are in your context — do not re-read them.
+know which check applies. If they are already in your context (Claude Code
+loads what `CLAUDE.md` `@`-imports), do not re-read them; otherwise read them.
 
 What to run (use the Makefile — never the raw test runner against system-wide
 tooling):

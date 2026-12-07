@@ -28,6 +28,8 @@
 #      Commit hooks run: this script never passes --no-verify.
 #   6. pushes, only with --push. Push only reviewed commits (AGENTS.md §8):
 #      unpushed == unreviewed is the invariant the batched review relies on.
+#      LOOP_PUSH=0 (set by loop.sh --no-push, the codex default) skips the push
+#      and says so: the commit stays local for the owner to push.
 #
 # Usage:
 #   loop/step-done.sh --commit "<message>" [--push] [--all] [--no-tick | --steps "N M …"]
@@ -245,7 +247,9 @@ ARMED=0
 echo ">> committed $(git rev-parse --short HEAD): $(git log -1 --format=%s)"
 
 # ── 6. push ──────────────────────────────────────────────────────────────────
-if [[ "$PUSH" -eq 1 ]]; then
+if [[ "$PUSH" -eq 1 && "${LOOP_PUSH:-1}" == 0 ]]; then
+  echo ">> push skipped: LOOP_PUSH=0 — this loop commits locally; the owner pushes"
+elif [[ "$PUSH" -eq 1 ]]; then
   git push -q || die "push failed — the commit is local; push by hand"
   echo ">> pushed"
 fi

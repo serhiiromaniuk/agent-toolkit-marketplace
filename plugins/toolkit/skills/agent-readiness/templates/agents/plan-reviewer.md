@@ -62,7 +62,7 @@ LOW      <id> PLAN.md:line — …
 ```
 
 Then one tally line. No preamble, no praise, no restating the plan. If the plan is
-sound, say exactly that in one line. You never edit a file.
+sound, reply with exactly the line `The plan is sound.` You never edit a file.
 
 ## Calibration
 

@@ -28,7 +28,8 @@
 #   · a rules file CLAUDE.md `@`-imports (directly or through another import) is
 #     reported in `.loaded` and left OUT of `.read`. Imports are parsed the way
 #     Claude Code parses them: relative to the importing file, and never inside
-#     a fenced block or a `code span`;
+#     a fenced block or a `code span`. Only under Claude Code (LOOP_AGENT=claude,
+#     or CLAUDECODE=1): for any other agent `.loaded` is empty;
 #   · LOG.md is never in `.read` — `--context` prints its newest two entries;
 #   · the spec leaves `.read` when every `spec §<key>` the current step cites
 #     resolves to a heading of it — `--context` prints just those sections.
@@ -83,10 +84,17 @@ ERROR=""
 
 # ── rules: already loaded by CLAUDE.md, or still to read ─────────────────────
 # Claude Code loads CLAUDE.md and every file it `@`-imports, into the main
-# session and into every subagent. Re-reading those is pure waste.
+# session and into every subagent. Re-reading those is pure waste. No other agent
+# loads them (Codex does not read CLAUDE.md or expand `@` imports), so for any
+# other agent — or one this script cannot identify — every rule file is still to
+# read: a bigger read, never a missing one. LOOP_AGENT is set by loop.sh and
+# role.sh; CLAUDECODE=1 by Claude Code in its own shells.
+AGENT="${LOOP_AGENT:-}"
+[[ -z "$AGENT" && "${CLAUDECODE:-}" == 1 ]] && AGENT=claude
 LOADED=()
 RULES=()
-[[ -f CLAUDE.md ]] && LOADED+=(CLAUDE.md)
+# CLAUDE_CODE_SIMPLE (`claude --bare`) skips CLAUDE.md: then nothing is loaded.
+[[ "$AGENT" == claude && -f CLAUDE.md && -z "${CLAUDE_CODE_SIMPLE:-}" ]] && LOADED+=(CLAUDE.md)
 imports_of() { # imports_of <file> → the repo-relative paths it `@`-imports, one per line
   # Resolved relative to the importing file's directory; fenced blocks and code
   # spans are skipped; home (~) and absolute imports are ignored. A token with
@@ -336,7 +344,10 @@ branch="$(git symbolic-ref --short -q HEAD 2>/dev/null || git rev-parse --short 
 # ── unreviewed work: commits not yet pushed ──────────────────────────────────
 # AGENTS.md §8: a commit is pushed only once reviewed, so "ahead of upstream"
 # IS the batch still owed a reviewer pass. -1 = no upstream: review every step.
+# LOOP_PUSH=0 (a loop that never pushes) is the same case: with nothing pushed,
+# the ahead count would never fall, so every step is reviewed before its commit.
 unreviewed="$(git rev-list --count '@{u}..HEAD' 2>/dev/null || echo -1)"
+[[ "${LOOP_PUSH:-1}" == 0 ]] && unreviewed=-1
 
 # ── last result: the newest LOG.md entry heading ─────────────────────────────
 # Deliberately NOT read from the pointer files. Deriving it here is what lets a

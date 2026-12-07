@@ -58,8 +58,10 @@ Input is the graded gaps from Mode 1 (read `.agent-readiness/score.json`). Prior
 The reference implementation to install from is bundled with this skill (domain-free, drop-in)
 in the `templates/` directory next to this SKILL.md — resolve its absolute path from the
 installed skill directory, not the target repo. Every `templates/...` path below is relative
-to that skill directory. The bundled loop, agents and commands target Claude Code; for another
-agent, audit them as examples and adapt them only if the user requests that runtime.
+to that skill directory. The bundled loop drives Claude Code or Codex (`loop.sh --backend codex`;
+roles then run through `loop/role.sh`, see `templates/loop/README.md`); the slash commands are
+Claude Code's. For another agent, audit them as examples and adapt them only if the user requests
+that runtime.
 
 **Ask which apply-mode**, then:
 

@@ -152,7 +152,7 @@ gates this.
 
 **Cadence & milestones**
 - **Commit after every completed change, scope, or task** — do not batch
-  unrelated work. **Push once it is reviewed** (AGENTS.md §8): risky changes at
+  unrelated work. **Push once it is reviewed** (AGENTS.md §8; never under `LOOP_PUSH=0`): risky changes at
   once, low-risk ones with their batched review, so the remote lags by at most
   three reviewed-pending commits and never holds an unreviewed one.
 - Tag milestones per the phase table (`git tag v0.1-<name>` then `git push

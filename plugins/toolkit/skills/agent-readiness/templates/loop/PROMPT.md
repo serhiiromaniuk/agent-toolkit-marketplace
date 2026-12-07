@@ -9,6 +9,19 @@ iteration of a bounded loop. You have NO memory of previous iterations —
 everything you need is on disk. Do exactly ONE increment, verify it, commit it,
 and stop with a marker. Be disciplined, not clever.
 
+**Roles.** `planner`, `plan-reviewer`, `reviewer`, `close-reviewer`,
+`adjudicator`, `scout` and `verifier` are prompts in `.claude/agents/<role>.md`.
+Under Claude Code, spawn them as subagents — unless `LOOP_ROLE_BACKEND` is set.
+Then, and under any other agent (Codex: `LOOP_AGENT=codex`), run
+`loop/role.sh <role> <<'BRIEF' … BRIEF` instead, with the brief a subagent would
+get (the step's text, the commit range): it runs the same prompt in a fresh
+headless agent — by default on the vendor that is not driving, when installed —
+and prints the verdict. A batched reviewer gets `--steps "N …"`; a planner or
+scout gets `--expect <the file it must write>`. It calls a model over the network, so in a Codex sandbox
+run it **with escalation**, like `git commit` (it exits 3 at once otherwise).
+**A role that fails** — non-zero exit, or a reply without its result — **is not a
+pass**: do not commit, close or tag on it; emit `<<LOOP:BLOCKED>>` naming the role.
+
 ## 1. Load context — run the oracle FIRST, then read only what it names
 
 **First command of the turn:**
@@ -25,7 +38,7 @@ row, and `git status --porcelain`. Then:
 1. **Read exactly the files in `.read`, and nothing else, then run
    `.context_cmd` (`loop/where.sh --context`) once.** That pair is the read
    contract. `.read` leaves out what is already in your context (`.loaded`: the
-   rules `CLAUDE.md` imports) and the active `LOG.md`; `--context` prints the
+   rules `CLAUDE.md` imports, under Claude Code only) and the active `LOG.md`; `--context` prints the
    current step's full text, the newest two LOG entries and only the governing-spec
    sections the step cites (`.spec_sections`). Do **NOT** browse `tasks/INDEX.md`
    for orientation, do not open the whole `LOG.md`, and **never** open a CLOSED
@@ -103,7 +116,7 @@ reading the whole control plane.
 - **You MAY tag a milestone and roll into the next phase autonomously** — but
   ONLY after that phase's objective gate has passed (the project's check
   command, e.g. `make check`, is green; the phase's documented acceptance
-  criteria are met). Tag, push the tag, open the next phase's task from
+  criteria are met). Tag, push the tag (`LOOP_PUSH=0`: tag only), open the next phase's task from
   `_template/`, and continue. Never weaken a gate threshold to get a tag.
 - **The human-only boundary is permanent — never cross it.** Never touch
   secrets, production deploys, destructive infrastructure, or irreversible
@@ -115,7 +128,11 @@ reading the whole control plane.
 - Implement it. Stay inside the architecture boundaries (see RULES.md: vendor
   SDKs behind their adapter only; config in one place; small files; no forbidden
   dependencies).
-- **A parallel group is one increment** (`.parallel_steps`, AGENTS.md §8a): fan
+- **A parallel group is one increment** (`.parallel_steps`, AGENTS.md §8a).
+  Without subagents (role.sh), do the group's steps one after another in this
+  increment: check every member's `(needs Qn)`, give the batched reviewer every
+  member's text and the group's uncommitted diff (`git diff HEAD` plus new
+  files), not a commit range, and tick them together with `--steps`. With subagents: fan
   out one subagent per step — read-only discovery or disjoint new files in the
   same tree, anything else on its own branch in its own worktree; a read-only
   discovery step goes to the **`scout`** subagent — then
@@ -154,7 +171,8 @@ The writer is never its own grader. What changed decides WHEN the grader runs:
 How to run it — **pipelined, never skipped:**
 
 1. The gate is green (`make check`, run once). Spawn the **`reviewer`**
-   (`.claude/agents/reviewer.md`) **in the background** in a fresh context, and give it
+   (`.claude/agents/reviewer.md`) **in the background** in a fresh context —
+   without subagents, `loop/role.sh reviewer` in the foreground — and give it
    **THIS STEP'S OWN TEXT** — number, title, acceptance criteria, verbatim from
    `PLAN.md` (for a batch: the commit range `@{u}..HEAD` and every covered step's
    text). An increment no PLAN step covers passes its own source instead: the
@@ -242,7 +260,7 @@ the reason instead. Never end silently.
 - `<<LOOP:CONTINUE>>` — increment done, more steps remain in this phase.
 - `<<LOOP:PHASE_COMPLETE>>` — every step done AND the phase gate passed. Before
   emitting: write `OUTCOME.md`, then **tag the milestone** (`git tag <vX.Y-name>
-  && git push --tags`), update `INDEX.md`/`STATE.md`, and **open the next
+  && git push --tags`; under `LOOP_PUSH=0` tag only — the owner pushes), update `INDEX.md`/`STATE.md`, and **open the next
   phase's task** from `_template/`. The loop re-invokes and continues into that
   phase. (Tag only when the gate objectively passed — never weaken a threshold
   to tag.)

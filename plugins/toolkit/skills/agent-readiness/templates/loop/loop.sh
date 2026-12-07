@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # loop/loop.sh — the bounded agent-loop harness.
 #
-# Re-feeds loop/PROMPT.md to a fresh `claude -p` agent each iteration. Progress
+# Re-feeds loop/PROMPT.md to a fresh headless agent each iteration — `claude -p`
+# by default, `codex exec` with --backend codex (loop/backends.sh). Progress
 # lives on disk (tasks/ + loop/STATE.md) and in git, NOT in the context window.
 # The loop reads where it left off, does ONE verified increment, commits, and
 # emits a marker. See loop/README.md and AGENTS.md §4.
@@ -10,6 +11,9 @@
 #   loop/loop.sh                                   # default cap (8), supervised
 #   loop/loop.sh --max-iterations 20
 #   loop/loop.sh --model opus                      # pin the driver model
+#   loop/loop.sh --backend codex --model gpt-6.2-sol   # Codex drives (default: claude)
+#   loop/loop.sh --no-push                         # commit and tag locally only (codex: the default)
+#   loop/loop.sh --backend codex --push            # let a codex run push (see README "Codex as the driver")
 #   loop/loop.sh --skip-permissions                # no permission prompts (unattended)
 #   loop/loop.sh --continuous                      # DONE/BLOCKED/GATE_FAILED stop; retry transients
 #   loop/loop.sh --stop-on-phase                   # ALSO stop at PHASE_COMPLETE (one milestone, then hand back)
@@ -27,6 +31,9 @@
 #   6 --max-iterations reached                                       128+n interrupted by signal n
 #
 # Environment:
+#   LOOP_PUSH          exported to the agent: 0 = never push (step-done.sh skips --push, where.sh
+#                      then has every step reviewed before its commit); set by --push/--no-push
+#   KILL_GRACE=10      seconds a stopped agent and its descendants get before SIGKILL
 #   LIMIT_WAIT=1800    seconds to wait out a usage/rate limit before retrying
 #   LIMIT_MAX=12       consecutive limit waits before giving up (exit 1)
 #   FAIL_BACKOFF=15    --continuous: seconds × consecutive-failure count between retries
@@ -36,9 +43,10 @@
 # interactive/greeting plugins. Such plugins inject prompts/hooks that make the
 # headless `claude -p` agent answer conversationally instead of executing
 # PROMPT.md (a "…Ready. What do you need?" reply with no marker). The repo's own
-# .claude/agents load regardless of config dir.
+# .claude/agents load regardless of config dir. The codex backend ignores the
+# user's config.toml by itself (backends.sh).
 #
-# Requires the `claude` CLI on PATH. Works from any directory inside the repo.
+# Requires the backend's CLI on PATH. Works from any directory inside the repo.
 
 set -uo pipefail
 
@@ -62,6 +70,9 @@ CONTINUOUS=0
 STOP_ON_PHASE=0                    # --stop-on-phase: halt after one milestone instead of rolling on
 UNATTENDED=0                       # --skip-permissions: no permission prompts (backends.sh)
 BACKEND=claude
+PUSH=""                            # --push=1 / --no-push=0; empty = the backend's default
+OUT_FILE="<output file>"           # real temp files once the loop runs (not in --dry-run)
+LAST_FILE="<final-message file>"
 MAX_CONSEC=5                       # stop after this many consecutive hard failures
 LIMIT_WAIT="${LIMIT_WAIT:-1800}"   # seconds to wait out a usage/rate limit (default 30m)
 LIMIT_MAX="${LIMIT_MAX:-12}"       # consecutive limit waits before giving up (12 × 30m = 6h)
@@ -92,7 +103,14 @@ while [[ $# -gt 0 ]]; do
       MODEL="$2"
       shift 2
       ;;
+    --backend)
+      need_value "$@"
+      BACKEND="$2"
+      shift 2
+      ;;
     --skip-permissions) UNATTENDED=1 && shift ;;
+    --push) PUSH=1 && shift ;;
+    --no-push) PUSH=0 && shift ;;
     --continuous) CONTINUOUS=1 && shift ;;
     --stop-on-phase) STOP_ON_PHASE=1 && shift ;;
     --dry-run) DRY_RUN=1 && shift ;;
@@ -104,6 +122,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+declare -F "${BACKEND}_argv" >/dev/null || usage_error "unknown --backend: $BACKEND (backends.sh has: claude, codex)"
+if [[ -z "$PUSH" ]]; then
+  PUSH=1
+  declare -F "${BACKEND}_push_default" >/dev/null && PUSH="$("${BACKEND}_push_default")"
+fi
 [[ "$MAX_ITERS" =~ ^[1-9][0-9]*$ ]] || usage_error "--max-iterations needs a positive integer, got: $MAX_ITERS"
 for v in LIMIT_WAIT LIMIT_MAX FAIL_BACKOFF; do
   [[ "${!v}" =~ ^[0-9]+$ ]] || usage_error "$v must be a non-negative integer, got: ${!v}"
@@ -125,6 +148,9 @@ if [[ -f "loop/env.sh" ]]; then
     exit 1
   }
 fi
+# After env.sh, so it cannot override the flag: every agent and script the loop
+# starts reads it (step-done.sh skips --push, where.sh reviews every step).
+export LOOP_PUSH="$PUSH"
 
 # If CLAUDE_CONFIG_DIR is already exported, respect it so every iteration uses
 # the intended config (agents, settings, permissions) regardless of which
@@ -137,9 +163,12 @@ if [[ -n "${CLAUDE_CONFIG_DIR:-}" ]]; then export CLAUDE_CONFIG_DIR; fi
 # belongs where none are set (loop/README.md "Credentials"). Checked after
 # loop/env.sh, whose exports count too. Names only, never values. A forwarded
 # SSH_AUTH_SOCK counts: it opens every host the agent's keys open. The agent's own
-# login (ANTHROPIC_*, CLAUDE_*) is left out: the CLI needs it. Warn-only.
+# login (backends.sh <b>_login_re: ANTHROPIC_*/CLAUDE_* for claude, exactly
+# OPENAI_API_KEY/CODEX_API_KEY for codex) is left out: the CLI needs it. Warn-only.
 CRED_RE='(TOKENS?|SECRETS?|PASSWORD|PASSWD|CREDENTIALS?)(_|$)|(^|_)(API_?KEY|ACCESS_KEY|PRIVATE_KEY)(_|$)|_(KEY|PAT|PWD)$|_DSN$|^(DATABASE_URL|SSH_AUTH_SOCK)$'
-cred_vars="$(compgen -e | grep -E "$CRED_RE" | grep -vE '^(ANTHROPIC|CLAUDE)_' | sort | tr '\n' ' ')"
+LOGIN_RE='^$'
+declare -F "${BACKEND}_login_re" >/dev/null && LOGIN_RE="$("${BACKEND}_login_re")"
+cred_vars="$(compgen -e | grep -E "$CRED_RE" | grep -vE "$LOGIN_RE" | sort | tr '\n' ' ')"
 if [[ -n "$cred_vars" ]]; then
   echo ">> WARN credential-like variables are set; every command the agent runs can read them: ${cred_vars% }" >&2
   echo "   Run the loop where they are not set (loop/README.md \"Credentials\")." >&2
@@ -176,13 +205,13 @@ stop_code() {
 
 # bash < 4.4 treats an empty array as unbound under `set -u`; ${a[@]+…} is the
 # portable spelling (stock macOS ships bash 3.2).
-echo ">> loop | repo=$REPO_ROOT | prompt=$PROMPT_FILE | max-iterations=$MAX_ITERS"
-echo ">> model=${MODEL:-<config default>} | perms=$("${BACKEND}_perms") | continuous=$CONTINUOUS | stop-on-phase=$STOP_ON_PHASE"
+echo ">> loop | repo=$REPO_ROOT | backend=$BACKEND | prompt=$PROMPT_FILE | max-iterations=$MAX_ITERS"
+echo ">> model=${MODEL:-<config default>} | perms=$("${BACKEND}_perms") | push=$([[ "$PUSH" == 1 ]] && echo on || echo off) | continuous=$CONTINUOUS | stop-on-phase=$STOP_ON_PHASE"
 echo ">> $("${BACKEND}_describe")"
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo ">> --dry-run: would run up to $MAX_ITERS times:"
   "${BACKEND}_argv" "$PROMPT_FILE"
-  echo "   ${AGENT_ARGV[*]}"
+  echo "   ${AGENT_ARGV[*]}${AGENT_STDIN:+ < $AGENT_STDIN}"
   echo "---- prompt ----"
   cat "$PROMPT_FILE"
   exit 0
@@ -209,13 +238,21 @@ fi
 # `$(agent …)` capture is never forwarded TERM/INT, and an agent orphaned by a
 # killed harness keeps acting with nobody watching — worst under
 # --skip-permissions.
+OUT_FILE=""
+LAST_FILE=""
+trap 'rm -f ${OUT_FILE:+"$OUT_FILE"} ${LAST_FILE:+"$LAST_FILE"}' EXIT
 OUT_FILE="$(mktemp "${TMPDIR:-/tmp}/agent-loop.XXXXXX")" || exit 1
+LAST_FILE="$(mktemp "${TMPDIR:-/tmp}/agent-loop-final.XXXXXX")" || exit 1
+# Which agent runs: where.sh reads it to decide which rules are already loaded.
+export LOOP_AGENT="$BACKEND"
 child=""
+SETSID=""
+setsid -w true 2>/dev/null && SETSID="setsid -w"
 # shellcheck disable=SC2317 # reason: invoked by traps, not unreachable
 on_signal() { # on_signal <name> <exit code>
   trap - TERM INT HUP
   if [[ -n "$child" ]]; then
-    kill -TERM "$child" 2>/dev/null
+    kill_tree "$child" # the CLI, its escalated tool calls and nested role agents (backends.sh)
     wait "$child" 2>/dev/null
   fi
   echo "" >&2
@@ -225,13 +262,18 @@ on_signal() { # on_signal <name> <exit code>
 trap 'on_signal TERM 143' TERM
 trap 'on_signal INT 130' INT
 trap 'on_signal HUP 129' HUP
-trap 'rm -f "$OUT_FILE"' EXIT
 
-run_agent() { # → sets $out and returns the agent's exit code
+run_agent() { # → sets $out, returns the agent's exit code
   "${BACKEND}_argv" "$PROMPT_FILE"
+  # A run that writes no final message must not inherit the last one.
+  : >"$LAST_FILE" || {
+    echo ">> cannot empty $LAST_FILE — stopping." >&2
+    exit 1
+  }
   # 9>&- : the agent (and anything it leaves running, e.g. a dev server) must not
-  # inherit the lock, or the next loop would refuse to start.
-  "${AGENT_ARGV[@]}" >"$OUT_FILE" 2>&1 </dev/null 9>&- &
+  # inherit the lock, or the next loop would refuse to start. setsid: the agent
+  # leads its own session, so kill_tree also finds what it orphaned.
+  $SETSID "${AGENT_ARGV[@]}" >"$OUT_FILE" 2>&1 <"${AGENT_STDIN:-/dev/null}" 9>&- &
   child=$!
   wait "$child"
   local rc=$?
@@ -253,7 +295,9 @@ for ((i = 1; i <= MAX_ITERS; i++)); do
     # Session/usage/rate limit — checked ONLY on a failed run. Wait it out and
     # retry the SAME iteration (no failure count, no iteration consumed), but
     # only LIMIT_MAX times in a row.
-    if grep -qiE "$LIMIT_RE" <<<"$out"; then
+    diag="$out"
+    declare -F "${BACKEND}_limit_text" >/dev/null && diag="$("${BACKEND}_limit_text")"
+    if grep -qiE "$LIMIT_RE" <<<"$diag"; then
       limit_waits=$((limit_waits + 1))
       if [[ "$limit_waits" -gt "$LIMIT_MAX" ]]; then
         echo ">> usage/rate limit seen $limit_waits times in a row (LIMIT_MAX=$LIMIT_MAX) — stopping." >&2
@@ -287,7 +331,11 @@ for ((i = 1; i <= MAX_ITERS; i++)); do
   # reconcile does exactly this), quoting the protocol — so a whole-output grep
   # false-stops on the agent's own narration. If the last marker-bearing line
   # somehow carries both kinds, stop wins (fail toward the human, never past one).
-  marker_line="$(grep -F '<<LOOP:' <<<"$out" | tail -n1 || true)"
+  if declare -F "${BACKEND}_marker_line" >/dev/null; then
+    marker_line="$("${BACKEND}_marker_line")"
+  else
+    marker_line="$(grep -F '<<LOOP:' <<<"$out" | tail -n1 || true)"
+  fi
 
   # Hard terminals — always honoured (DONE / BLOCKED / GATE_FAILED).
   stop=""

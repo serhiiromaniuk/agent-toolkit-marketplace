@@ -38,6 +38,10 @@ export HOME="$ROOT/home"
 mkdir -p "$HOME"
 printf '[user]\n\tname = t\n\temail = t@t\n[init]\n\tdefaultBranch = main\n' >"$HOME/.gitconfig"
 export GIT_CONFIG_NOSYSTEM=1
+# where.sh reports rules as already loaded only under Claude Code: say so
+# explicitly, whatever shell runs the suite (CLAUDECODE=1 inside Claude Code).
+export LOOP_AGENT=claude
+unset CLAUDECODE
 unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 
 ok() {
@@ -160,6 +164,14 @@ C="$(cd "$W" && loop/where.sh --context)"
 
 eq "rules imported by CLAUDE.md (transitively) are .loaded, not .read" \
   "$(jq -c '.loaded' <<<"$J")" '["CLAUDE.md","RULES.md","AGENTS.md"]'
+eq "under codex nothing is .loaded: every rule file is in .read" \
+  "$(cd "$W" && LOOP_AGENT=codex loop/where.sh --json | jq -c '[.loaded, .read[0:2]]')" '[[],["RULES.md","AGENTS.md"]]'
+eq "an agent where.sh cannot identify reads the rules too" \
+  "$(cd "$W" && env -u LOOP_AGENT -u CLAUDECODE loop/where.sh --json | jq -c '.loaded')" '[]'
+eq "CLAUDECODE=1 (a Claude Code shell) counts as claude" \
+  "$(cd "$W" && env -u LOOP_AGENT CLAUDECODE=1 loop/where.sh --json | jq -c '.loaded')" '["CLAUDE.md","RULES.md","AGENTS.md"]'
+eq "claude --bare (CLAUDE_CODE_SIMPLE) loads no CLAUDE.md: nothing is .loaded" \
+  "$(cd "$W" && LOOP_AGENT=claude CLAUDE_CODE_SIMPLE=1 loop/where.sh --json | jq -c '.loaded')" '[]'
 eq "LOG.md is never in .read" "$(jq '[.read[] | select(endswith("LOG.md"))] | length' <<<"$J")" 0
 eq "every cited § resolves → spec leaves .read" "$(jq '[.read[] | select(. == "docs/spec.md")] | length' <<<"$J")" 0
 eq "spec_sections names §Wave 1 and §2, not foreign §1 or §10" \
@@ -411,6 +423,11 @@ prc=$?
 check "a push failure → exit 3, but the commit stays" \
   test "$prc" -eq 3 -a "$(sd rev-parse HEAD)" != "$headp" -a "$(sd log -1 --format=%s)" = "docs: unpushable"
 check "…and says so" has "$pout" 'push failed'
+headp="$(sd rev-parse HEAD)"
+pout="$(cd "$S" && LOOP_PUSH=0 loop/step-done.sh --commit "docs: local only" --no-tick --push 2>&1)"
+check "LOOP_PUSH=0: --push commits but does not push (no push failure)" \
+  test $? -eq 0 -a "$(sd rev-parse HEAD)" != "$headp"
+check "…and says the push was skipped" has "$pout" 'push skipped: LOOP_PUSH=0'
 check "--help works from a subdirectory" has "$(cd "$S/docs" && ../loop/step-done.sh --help)" 'Usage:'
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -536,10 +553,24 @@ d="$FAKE_DIR"
 n=$(($(cat "$d/n" 2>/dev/null || echo 0) + 1))
 echo "$n" >"$d/n"
 printf '%s\n' "$*" >>"$d/args"
+cat >"$d/stdin"
+printf '%s\n' "${LOOP_PUSH:-}" >"$d/push"
 act="$(sed -n "${n}p" "$d/seq")"
 [ -n "$act" ] || act=DONE
 case "$act" in
   CONTINUE | DONE | BLOCKED | GATE_FAILED | PHASE_COMPLETE) echo "did a step" && echo "<<LOOP:$act>>" ;;
+  REVIEW) echo "INTENT: satisfied — clean" ;;
+  PLAN) touch tasks/*/PLAN.md && echo "wrote the plan" ;;
+  SAY) cat "$d/say" ;;
+  NEST)
+    # a child that forks only when told to stop: the late fork must not outlive the loop
+    (
+      trap '(sleep 3 && touch "$d/nested_survived") & exit 0' TERM
+      sleep 30 &
+      wait
+    ) &
+    echo $$ >"$d/pid" && sleep 30
+    ;;
   NARRATE) echo "the last iteration stopped with <<LOOP:BLOCKED>>; reconciled" && echo "<<LOOP:CONTINUE>>" ;;
   NOMARK) echo "Ready. What do you need?" ;;
   LIMIT) echo "Claude usage limit reached. Your limit resets at 5pm" && exit 1 ;;
@@ -551,7 +582,7 @@ esac
 EOF
 chmod +x "$ROOT/bin/claude"
 seqs() { # seqs <action>... — reset the fake's script
-  rm -f "$FD/n" "$FD/args" "$FD/pid" "$FD/survived"
+  rm -f "$FD/n" "$FD/args" "$FD/pid" "$FD/survived" "$FD/nested_survived" "$FD/stdin" "$FD/agent" "$FD/push"
   printf '%s\n' "$@" >"$FD/seq"
 }
 calls() { cat "$FD/n" 2>/dev/null || echo 0; }
@@ -654,6 +685,232 @@ lp
 check "a broken loop/env.sh stops the loop, visibly" test $? -ne 0 -a "$(calls)" = 0
 check "…naming the problem" has "$LE" 'UNSET_IN_ENV_SH'
 rm "$L/loop/env.sh"
+
+# ── --backend codex (fake codex: transcript on stdout, final message in -o) ──
+cat >"$ROOT/bin/codex" <<'EOF'
+#!/usr/bin/env bash
+d="$FAKE_DIR"
+n=$(($(cat "$d/n" 2>/dev/null || echo 0) + 1))
+echo "$n" >"$d/n"
+printf '%s\n' "$*" >>"$d/args"
+printf '%s\n' "${LOOP_AGENT:-}" >"$d/agent"
+printf '%s\n' "${LOOP_PUSH:-}" >"$d/push"
+cat >"$d/stdin"
+last=""
+while [ $# -gt 0 ]; do
+  [ "$1" = "-o" ] && last="$2"
+  shift
+done
+act="$(sed -n "${n}p" "$d/seq")"
+[ -n "$act" ] || act=DONE
+echo "exec: working on it"
+case "$act" in
+  CONTINUE | DONE | BLOCKED) echo "did a step" && printf 'did a step\n<<LOOP:%s>>\n' "$act" >"$last" ;;
+  QUOTED) echo "the protocol says <<LOOP:DONE>> at the end" && printf 'no marker here\n' >"$last" ;;
+  NOFINAL) echo "<<LOOP:DONE>>" ;;
+  PROSE) printf '<<LOOP:DONE>> is what I would say next\nbut I stopped here\n' >"$last" ;;
+  REVIEW) printf 'INTENT: satisfied — clean\n' >"$last" ;;
+  LIMIT) echo "ERROR: You've hit your usage limit. Try again at 5:00 PM." >&2 && exit 1 ;;
+  QUOTA_EARLY) echo "read docs/quota.md" && for _ in 1 2 3 4 5 6; do echo "working"; done && echo "boom" && exit 1 ;;
+  QUOTA_NEAR) echo "the quota table in docs/limits.md is out of date" && echo "boom" && exit 1 ;;
+  INDENT) printf 'did a step\n   <<LOOP:DONE>>\n' >"$last" ;;
+  SAY) cat "$d/say" >"$last" ;;
+esac
+EOF
+chmod +x "$ROOT/bin/codex"
+seqs CONTINUE DONE
+lp --backend codex
+eq "--backend codex: CONTINUE then DONE → exit 0 after 2 iterations" "$? $(calls)" "0 2"
+check "…the agent is told it is codex (LOOP_AGENT)" has "$(cat "$FD/agent")" 'codex'
+check "…supervised by Codex's auto-reviewer, no user config, no injected AGENTS.md" \
+  has "$(head -1 "$FD/args")" '--approve-for-me --ignore-user-config -c project_doc_max_bytes=0 -o '
+check "…and the banner names the backend" has "$LO" 'backend=codex'
+check "…the prompt goes on stdin, not as an argument" grep -qxF 'Do one step.' "$FD/stdin"
+check "…and pushing is off by default (LOOP_PUSH=0, banner push=off)" test "$(cat "$FD/push")" = 0 -a -n "$(grep -F 'push=off' <<<"$LO")"
+seqs DONE
+lp --backend codex --push
+check "--push lets a codex run push (LOOP_PUSH=1)" test "$(cat "$FD/push")" = 1
+seqs DONE
+lp
+check "claude pushes by default (LOOP_PUSH=1)" test "$(cat "$FD/push")" = 1
+seqs DONE
+lp --no-push
+check "--no-push → LOOP_PUSH=0 under claude too" test "$(cat "$FD/push")" = 0
+seqs DONE
+lp --backend codex --model gpt-x --skip-permissions
+check "--model → -m, --skip-permissions → no sandbox, no approvals" \
+  has "$(cat "$FD/args")" '-m gpt-x --dangerously-bypass-approvals-and-sandbox'
+seqs QUOTED
+lp --backend codex
+eq "a marker in the transcript, not in the final message, is no marker" "$? $(calls)" "1 1"
+seqs PROSE
+lp --backend codex
+eq "a marker quoted in the closing prose, not its last line, is no marker" "$? $(calls)" "1 1"
+seqs QUOTA_NEAR
+lp --backend codex
+eq "'quota' just before an unrelated error is no usage limit (only ERROR: lines count)" "$? $(calls)" "1 1"
+seqs INDENT
+lp --backend codex
+eq "an indented marker is not the exact last line" "$? $(calls)" "1 1"
+printf 'export LOOP_PUSH=1\n' >"$L/loop/env.sh"
+seqs DONE
+lp --backend codex
+rm -f "$L/loop/env.sh"
+check "loop/env.sh cannot turn pushing back on (LOOP_PUSH=0 reaches the agent)" test "$(cat "$FD/push")" = 0
+seqs QUOTA_EARLY
+lp --backend codex
+eq "'quota' earlier in a failed run's transcript is no usage limit" "$? $(calls)" "1 1"
+seqs CONTINUE NOFINAL
+lp --backend codex
+eq "no final message → no marker; the last iteration's is not reused" "$? $(calls)" "1 2"
+seqs LIMIT DONE
+lp --backend codex --max-iterations 1
+eq "a codex usage limit is waited out like claude's" "$? $(calls)" "0 2"
+seqs DONE
+OPENAI_API_KEY=x lp --backend codex
+check "OPENAI_API_KEY is codex's own login, not a credential warning" lacks "$LE" 'OPENAI_API_KEY'
+seqs DONE
+OPENAI_API_KEY=x lp
+check "…but under claude it is named" has "$LE" 'OPENAI_API_KEY'
+seqs DONE
+lp --backend codex --dry-run
+check "--dry-run shows the codex command" has "$LO" 'codex exec --approve-for-me --ignore-user-config -c project_doc_max_bytes=0 -o <final-message file> - < loop/PROMPT.md'
+lp --backend nope
+eq "an unknown --backend → exit 2" "$?" 2
+check "…naming the known ones" has "$LE" 'unknown --backend: nope'
+
+# ── role.sh (the same fakes) ──
+mkdir -p "$L/.claude/agents"
+for r in reviewer close-reviewer verifier plan-reviewer adjudicator; do
+  printf -- '---\nname: %s\ntools: Read, Grep, Glob, Bash\nmodel: opus\neffort: high\n---\n\nYou are the %s.\n' "$r" "$r" \
+    >"$L/.claude/agents/$r.md"
+done
+printf -- '---\nname: planner\ntools: Read, Grep, Glob, Write\nmodel: opus\neffort: high\n---\n\nYou plan.\n' \
+  >"$L/.claude/agents/planner.md"
+rl() { # rl <env…> -- <role.sh args> — brief on stdin; rc in $?, stdout in $RO, stderr in $RE
+  local envs=()
+  while [[ $# -gt 0 && "$1" != -- ]]; do envs+=("$1") && shift; done
+  shift
+  (cd "$L" && env FAKE_DIR="$FD" PATH="$ROOT/bin:$PATH" ${envs[@]+"${envs[@]}"} loop/role.sh "$@") \
+    >"$ROOT/rl.out" 2>"$ROOT/rl.err"
+  local rc=$?
+  RO="$(cat "$ROOT/rl.out")"
+  RE="$(cat "$ROOT/rl.err")"
+  return "$rc"
+}
+seqs REVIEW
+rl LOOP_AGENT=codex -- reviewer <<<"Step 2: add the parser."
+eq "role.sh under a codex driver → graded by claude, verdict on stdout" "$? $RO" "0 INTENT: satisfied — clean"
+check "…with the role file's model, effort and tools, no MCP servers" \
+  has "$(cat "$FD/args")" '--model opus --effort high --tools Read,Grep,Glob,Bash --strict-mcp-config --permission-mode auto'
+check "…the role's body as the system prompt" has "$(cat "$FD/args")" '--append-system-prompt'
+check "…and the driver's brief as the user turn, on stdin" grep -qxF 'Step 2: add the parser.' "$FD/stdin"
+check "…without the frontmatter" lacks "$(cat "$FD/args")" 'name: reviewer'
+seqs REVIEW
+rl LOOP_AGENT=claude LOOP_ROLE_CODEX_MODEL=gpt-y -- reviewer <<<"Step 2."
+eq "role.sh under a claude driver → graded by codex, verdict from -o" "$? $RO" "0 INTENT: satisfied — clean"
+check "…read-only, no approvals, no rules, no network; effort from the role file, model from LOOP_ROLE_CODEX_MODEL" \
+  has "$(cat "$FD/args")" '-m gpt-y -c model_reasoning_effort=high -s read-only -c approval_policy=never -c approvals_reviewer=user -c sandbox_workspace_write.network_access=false -c web_search=disabled --ignore-rules --ignore-user-config -c project_doc_max_bytes=0 -o '
+check "…told to read the rule files, which codex does not load here" grep -qF 'read `RULES.md` `AGENTS.md` first.' "$FD/stdin"
+check "…and told it runs on codex" has "$(cat "$FD/agent")" 'codex'
+seqs REVIEW
+rl LOOP_AGENT=claude -- close-reviewer <<<"Close."
+check "a codex close-reviewer may write the tree, to re-run the checks" has "$(cat "$FD/args")" '-s workspace-write'
+seqs REVIEW
+rl LOOP_AGENT=claude -- reviewer --backend claude --model sonnet --effort low <<<"Step 2."
+check "--backend/--model/--effort override the defaults" has "$(cat "$FD/args")" '--model sonnet --effort low'
+seqs REVIEW
+rl LOOP_AGENT=claude LOOP_ROLE_BACKEND=claude -- reviewer <<<"Step 2."
+check "LOOP_ROLE_BACKEND picks the backend (claude ran, codex did not)" test ! -f "$FD/agent"
+mkdir -p "$ROOT/bin-claude"
+ln -sf "$ROOT/bin/claude" "$ROOT/bin-claude/claude"
+seqs REVIEW
+(cd "$L" && echo "Step 2." | env FAKE_DIR="$FD" PATH="$ROOT/bin-claude:/usr/bin:/bin" LOOP_AGENT=claude loop/role.sh reviewer) >"$ROOT/rl.out" 2>&1
+eq "the other vendor's CLI missing → the driver's own, in a fresh process" "$? $(calls)" "0 1"
+seqs DONE
+rl LOOP_AGENT=codex -- reviewer <<<"Step 2."
+eq "a reviewer reply without INTENT → exit 1, never a pass" "$?" 1
+check "…saying what is missing and not to act on it" has "$RE" 'lacks the reviewer result (see the role file'\''s output format) — do not commit'
+seqs PLAN
+PL="$(cd "$L" && ls tasks/*/PLAN.md | head -n1)"
+rl LOOP_AGENT=codex -- planner --expect "$PL" <<<"Write the plan."
+eq "a planner that wrote its --expect file → exit 0" "$?" 0
+seqs DONE
+rl LOOP_AGENT=codex -- planner --expect "$PL" <<<"Write the plan."
+eq "a planner that wrote nothing → exit 1" "$?" 1
+rl LOOP_AGENT=codex -- planner <<<"Write the plan."
+eq "a planner without --expect → exit 2" "$?" 2
+say() { # say <role> <reply> [role.sh args…] — the role replies <reply>; rc in $?
+  local role="$1" reply="$2"
+  shift 2
+  printf '%s\n' "$reply" >"$FD/say"
+  seqs SAY
+  rl LOOP_AGENT=codex -- "$role" "$@" <<<"Do it."
+}
+say close-reviewer "VERDICT: close-ish"
+eq "contract: 'VERDICT: close-ish' is no close-reviewer verdict" "$?" 1
+say close-reviewer "$(printf 'VERDICT: close\nVERDICT: hold')"
+eq "contract: two close-reviewer verdicts are no verdict" "$?" 1
+say close-reviewer "- **VERDICT:** close"
+eq "contract: a markdown-decorated 'VERDICT: close' passes" "$?" 0
+say verifier "VERDICT: PASSING"
+eq "contract: 'VERDICT: PASSING' is no verifier verdict" "$?" 1
+say plan-reviewer "The plan is unsound."
+eq "contract: 'The plan is unsound.' is no plan-reviewer result" "$?" 1
+say plan-reviewer "The plan is sound."
+eq "contract: 'The plan is sound.' passes" "$?" 0
+say plan-reviewer "HIGH H1 PLAN.md:4 — step 2 has no check. Fix: add one."
+eq "contract: a plan-reviewer finding line passes" "$?" 0
+say reviewer "$(printf 'INTENT 4: satisfied\nINTENT 5: shortfall — no test')" --steps "4 5"
+eq "contract: a batch with INTENT 4 and 5 passes --steps \"4 5\"" "$?" 0
+say reviewer "INTENT 4: satisfied" --steps "4 5"
+eq "contract: a batch missing INTENT 5 fails --steps \"4 5\"" "$?" 1
+say reviewer "INTENT: satisfactory"
+eq "contract: 'INTENT: satisfactory' is no reviewer verdict" "$?" 1
+say adjudicator "RULING: fits"
+eq "contract: 'RULING: fits' passes" "$?" 0
+seqs NOFINAL
+rl LOOP_AGENT=claude -- reviewer <<<"Step 2."
+eq "a role that writes no final message → exit 1" "$?" 1
+check "…saying so" has "$RE" 'printed no verdict'
+seqs FAIL
+rl LOOP_AGENT=codex -- reviewer <<<"Step 2."
+eq "a failing role agent → exit 1" "$?" 1
+check "…with its output tail and the exit code" has "$RE" 'exited 1'
+seqs REVIEW
+rl LOOP_AGENT=codex CODEX_SANDBOX_NETWORK_DISABLED=1 -- reviewer <<<"Step 2."
+eq "escalated under Codex (network flag still set, git dir writable) → the role runs" "$? $(calls)" "0 1"
+seqs REVIEW
+chmod a-w "$(git -C "$L" rev-parse --absolute-git-dir)"
+rl LOOP_AGENT=codex CODEX_SANDBOX_NETWORK_DISABLED=1 -- reviewer <<<"Step 2."
+rc=$?
+chmod u+w "$(git -C "$L" rev-parse --absolute-git-dir)"
+eq "inside the Codex sandbox (git dir read-only) → exit 3 at once, no agent started" "$rc $(calls)" "3 0"
+check "…asking for the same command with escalated permissions" has "$RE" 'with escalated permissions'
+rl LOOP_AGENT=codex -- reviewer <<<""
+eq "an empty brief → exit 2" "$?" 2
+rl -- nosuchrole <<<"x"
+eq "an unknown role → exit 2" "$?" 2
+rl -- ../../etc/passwd <<<"x"
+eq "a role name with a path in it → exit 2" "$?" 2
+
+# ── stopping the loop reaches the agent's own children ──
+seqs NEST
+(cd "$L" && export FAKE_DIR="$FD" PATH="$ROOT/bin:$PATH" && exec loop/loop.sh) >"$ROOT/lp.out" 2>"$ROOT/lp.err" &
+lpid=$!
+for _ in $(seq 1 50); do
+  [[ -f "$FD/pid" ]] && break
+  sleep 0.1
+done
+kill -TERM "$lpid"
+wait "$lpid"
+sleep 4
+check "SIGTERM to the loop also stops what the agent's child forks while it shuts down" \
+  test ! -f "$FD/nested_survived"
+
+# ── LOOP_PUSH=0: commits stay local, every step is reviewed before its commit ──
+eq "where.sh under LOOP_PUSH=0 reports .unreviewed -1 (review every step)" \
+  "$(cd "$W" && LOOP_PUSH=0 loop/where.sh --json | jq -c '.unreviewed')" '-1'
 
 LOCKF="$(git -C "$L" rev-parse --absolute-git-dir)/.agent-loop.lock"
 if command -v flock >/dev/null 2>&1; then

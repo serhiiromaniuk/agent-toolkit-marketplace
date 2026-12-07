@@ -5,6 +5,51 @@ All notable changes to the `toolkit` plugin. Versions follow
 
 ## [Unreleased]
 
+### Added — agent-readiness: Codex as the loop driver
+
+- **`loop.sh --backend codex`.** The same loop, prompt, gates and exit codes,
+  driven by `codex exec`. Supervised runs use `--approve-for-me`: the
+  workspace-write sandbox, with escalations such as `git commit` judged by Codex's
+  automatic reviewer — the counterpart of claude's `auto` mode. The user's
+  `config.toml` is ignored, `AGENTS.md` is read whole instead of injected, the
+  prompt goes on stdin, and the completion marker must be the final message's
+  exact last line.
+- **`--push` / `--no-push` (`LOOP_PUSH`).** A codex run commits and tags locally
+  by default, because an automatic reviewer can approve a push: `step-done.sh`
+  skips `--push`, milestone tags are not pushed, `loop/env.sh` cannot turn it
+  back on, and `where.sh` then has every step reviewed before its commit.
+- **`loop/role.sh <role>`** runs a role from `.claude/agents/<role>.md` as a fresh
+  headless agent and prints its verdict, so a Codex driver has its graders too.
+  It defaults to the vendor that is not driving, so a Codex increment is graded
+  by Claude and the other way round; a Claude driver opts in with
+  `LOOP_ROLE_BACKEND`. A reply without the role's result exactly once
+  (`INTENT:`, `VERDICT:`, `RULING:`, `The plan is sound.`; one `INTENT <n>:` per
+  `--steps` entry; the planner's or scout's `--expect` file) fails instead of
+  passing. Codex roles run without approvals, user execpolicy rules or shell
+  network, read-only unless they write a file or re-run the checks, with web
+  search for the scout only; Claude roles get the role file's tools and no MCP
+  servers from config files, with the role prompt as the system prompt. Inside
+  Codex's sandbox it exits 3 at once and asks to be re-run escalated.
+
+### Fixed — agent-readiness `loop.sh`
+
+- **Stopping the loop stops the agent's whole process tree.** SIGTERM/INT/HUP
+  used to reach only the agent CLI; a process it had started (an escalated tool
+  call, a nested role agent) could keep running after the lock was released.
+  The loop now starts the agent in its own session (`setsid`, where present),
+  signals every descendant — also those forked during shutdown — kills what is
+  left after `KILL_GRACE` seconds, and releases the lock only once none runs.
+
+### Fixed — agent-readiness `where.sh`
+
+- **Rules are reported as already loaded only under Claude Code.** `.loaded` used
+  to assume every agent loads what `CLAUDE.md` `@`-imports, so a Codex driver
+  would never have read `RULES.md`. It now applies only for `LOOP_AGENT=claude`
+  or `CLAUDECODE=1`, and not under `claude --bare` (`CLAUDE_CODE_SIMPLE`); any
+  other or unknown agent gets every rule file in `.read`.
+  The role files no longer tell a grader to skip them on the strength of
+  `CLAUDE.md` alone.
+
 ### Changed — agent-readiness `loop.sh`
 
 - **The agent CLI is started through `loop/backends.sh`.** Its argv, permission

@@ -35,8 +35,9 @@ progress — both hold however well the model handles a long context.
 | `amendments-guard.sh` | `make amendments` — prints how many deferred reviewer findings in the active `PLAN.md`'s `## Amendments` are still OPEN. One `- A<n> … · disposition: <word>` item per finding; `open`/`deferred`/no field is open (format in the script header and `tasks/_template/PLAN.md`). Run at every task close (PROMPT §1). `--all` walks closed tasks too. Warn-only. |
 | `merge-gate.sh` | The prerequisite for parallel tasks: merges N branches into a throwaway worktree off the base branch (`MERGE_GATE_BASE`, default origin/HEAD → `main` → `master`) and runs the gate **once on the merged tree**. Two branches can be green alone and RED together — global LOC rows, one coverage/testcount ratchet, committed generated code. |
 | `STATE.md` | Only what no script can derive: the gate verdict, decisions not to relitigate, and carry-forwards aimed at a task with no folder yet. Changes on those events, **not** every iteration. |
-| `loop.sh` | The bounded harness. Runs `claude -p` with `PROMPT.md`, dispatches on the last completion marker, stops on a stop marker or `--max-iterations`, and exits with a code that says why (below). |
-| `backends.sh` | Sourced by `loop.sh`: how each agent CLI is started — its argv, permission flags and banner line. `loop.sh` launches the command itself, so signal forwarding and the lock work the same for every backend. |
+| `loop.sh` | The bounded harness. Runs `claude -p` (or `codex exec`, `--backend codex`) with `PROMPT.md`, dispatches on the last completion marker, stops on a stop marker or `--max-iterations`, and exits with a code that says why (below). |
+| `backends.sh` | Sourced by `loop.sh`: how each agent CLI (`claude`, `codex`) is started — its argv, permission flags, banner line and where its final message is. `loop.sh` launches the command itself, so signal forwarding and the lock work the same for every backend. |
+| `role.sh` | Runs one role (`reviewer`, `planner`, …) from its `.claude/agents/<role>.md` as a fresh headless agent and prints its verdict; the brief comes on stdin. How a driver without Claude subagents (Codex) starts its graders, and how a Claude driver gets one from the other vendor (`LOOP_ROLE_BACKEND`). Defaults to the vendor that is not the driver. |
 | `loop.sh --stop-on-phase` | Promotes `<<LOOP:PHASE_COMPLETE>>` to a hard terminal, so the run delivers exactly ONE milestone and hands back. Default is autonomous rollover — the agent tags the milestone and continues into the next phase. The stop lands **after** the tag, so nothing is half-done. |
 | `env.sh` *(optional)* | If present, sourced **once** when `loop.sh` starts; its exports reach every iteration's agent — put your toolchain on `PATH` here (child `claude -p` shells are non-interactive and don't source `~/.profile`). A failing `env.sh` stops the loop before the first iteration. Not created by default. |
 
@@ -59,7 +60,7 @@ can branch on it:
 | Exit | Meaning |
 |------|---------|
 | 0 | `<<LOOP:DONE>>` — the project goal is reached |
-| 1 | harness or agent failure: `claude` failed, no marker, a failure/limit cap, another loop holds the lock (stderr says which) |
+| 1 | harness or agent failure: the agent CLI failed, no marker, a failure/limit cap, another loop holds the lock (stderr says which) |
 | 2 | usage error (unknown flag, bad value) |
 | 3 | `<<LOOP:BLOCKED>>` — a human is needed |
 | 4 | `<<LOOP:GATE_FAILED>>` — a hard gate failed |
@@ -72,6 +73,8 @@ can branch on it:
 | `LIMIT_WAIT` | `1800` | seconds to wait out a usage/rate limit before retrying the same iteration |
 | `LIMIT_MAX` | `12` | consecutive limit waits before giving up (exit 1) |
 | `FAIL_BACKOFF` | `15` | `--continuous`: seconds × consecutive failures between retries |
+| `LOOP_PUSH` | set by `loop.sh` | `0` = commit and tag locally, never push (`--no-push`; the codex default). Exported to the agent, `step-done.sh` and `where.sh` |
+| `KILL_GRACE` | `10` | seconds a stopped agent and its descendants get after SIGTERM before SIGKILL |
 
 The single-instance lock lives in the git dir of the working tree (one per
 linked worktree) and needs `flock`; where `flock` is missing (stock macOS) the
@@ -98,10 +101,67 @@ loop/loop.sh --continuous --model opus --skip-permissions --max-iterations 1000
 
 | Flag | Effect |
 |------|--------|
-| `--continuous` | `DONE`/`BLOCKED`/`GATE_FAILED` still halt. A missing marker and transient `claude` errors are **retried** with linear backoff, bounded by a consecutive-failure cap (5) so a broken auth/API doesn't burn the whole budget. |
+| `--continuous` | `DONE`/`BLOCKED`/`GATE_FAILED` still halt. A missing marker and transient agent errors are **retried** with linear backoff, bounded by a consecutive-failure cap (5) so a broken auth/API doesn't burn the whole budget. |
 | `--skip-permissions` | Passes `--dangerously-skip-permissions` — no permission prompts. ⚠️ Then the human-only boundary in `AGENTS.md` + the `BLOCKED` marker are the *only* guardrail; run it only where you're happy letting an agent act freely. |
 | `--model <m>` | Pins the driver model (e.g. `opus`) for deterministic runs instead of inheriting the config default. |
 | `--stop-on-phase` | Halts at `PHASE_COMPLETE` instead of rolling on — one milestone per run, tagged and pushed before the stop. Use it when you want a human look at each milestone boundary. |
+
+### Codex as the driver
+
+```bash
+loop/loop.sh --backend codex --model gpt-6.2-sol   # supervised, commits and tags locally
+```
+
+Same `PROMPT.md`, markers, gates and exit codes; `loop/backends.sh` holds the
+differences:
+
+- **Supervised = `--approve-for-me`.** Codex's `workspace-write` sandbox makes
+  `.git` read-only and has no network, so `git commit` and a nested
+  `loop/role.sh` call each need an escalation, which Codex's automatic reviewer
+  approves or denies — the counterpart of claude's `auto` classifier. **It is a
+  classifier, not you:** like claude's `auto` it may approve a push or a
+  destructive command. So:
+  - **Pushing is off for codex** unless `--push` (`LOOP_PUSH=0`, which
+    `loop/env.sh` cannot override): `step-done.sh` skips `--push`, milestones
+    are tagged but not pushed, and `where.sh` has every step reviewed before its
+    commit. You push. The prompt and rules say so; `git push` itself is not
+    blocked, hence the next point.
+  - Run it where no forge write credential, SSH agent or writable remote is
+    reachable (see Credentials below). `--skip-permissions` passes
+    `--dangerously-bypass-approvals-and-sandbox` — no sandbox, no approvals:
+    only inside a container or VM built for it.
+- **The marker is the final message's exact last line** (`codex exec -o`),
+  never a line of the transcript or a marker quoted in the closing prose. A
+  failed run counts as a usage limit only on its last lines.
+- **`--ignore-user-config`:** your `config.toml`'s plugins, MCP servers and model
+  default stay out of the headless run; the login in `$CODEX_HOME` still applies.
+  Pass `--model`.
+- **No `AGENTS.md` injection** (`-c project_doc_max_bytes=0`). `LOOP_AGENT=codex`
+  makes `where.sh` put the rule files (`LOOP_RULES`, default `RULES.md
+  AGENTS.md`) in `.read`, so they are read whole, whatever their size or the
+  project's trust setting.
+- **Roles run through `loop/role.sh`,** escalated, by default on claude, so a
+  Codex increment is graded by another model family (`LOOP_ROLE_BACKEND` pins
+  one vendor for every role). A codex role gets no approvals, no user
+  execpolicy rules and no network for its shell commands; it is read-only
+  unless it writes a file or re-runs the checks (`close-reviewer`, `verifier`),
+  and only a `scout` gets hosted web search. A trusted project's
+  `.codex/config.toml` (MCP servers included) and Claude's project settings
+  still apply to roles. A role whose reply lacks its result exactly once
+  (`INTENT:`, `VERDICT:`, `RULING:`, `The plan is sound.`; with `--steps`, an
+  `INTENT <n>:` per step; for planner and scout, the `--expect` file) exits 1,
+  and the driver hands back instead of committing on it.
+- **Parallel groups run serially:** without subagents, the driver does a
+  group's steps one after another in one increment.
+
+Both subscriptions get used by picking `--backend` per run and by the graders
+defaulting to the other vendor. There is no automatic switch when one vendor's
+limit is hit: the limit is waited out (`LIMIT_WAIT`) as with claude. Stopping
+the loop stops the agent's whole process tree — escalated calls, nested role
+agents, and what they fork while shutting down — within `KILL_GRACE` seconds
+(default 10), then SIGKILL. On Linux the agent leads its own session
+(`setsid`), which finds orphans too; without `setsid` (stock macOS), a process
+orphaned before it was seen can survive.
 
 If the loop's child shells can't see your toolchain (verify fails with a spurious
 `GATE_FAILED`), create `loop/env.sh` to export `PATH`.
@@ -124,8 +184,8 @@ growing. The structural fix is that the credential is not there:
 
 `loop.sh` lists, by name only, the credential-like variables it sees at start
 (after `loop/env.sh`) — a forwarded `SSH_AUTH_SOCK` among them, since it opens
-every host the agent's keys open. The agent's own login (`ANTHROPIC_*`, `CLAUDE_*`) is left
-out; files such as `~/.aws/credentials` cannot be seen this way, which is why the
+every host the agent's keys open. The agent's own login (`ANTHROPIC_*`, `CLAUDE_*`
+for claude; exactly `OPENAI_API_KEY`/`CODEX_API_KEY` for codex) is left out; files such as `~/.aws/credentials` cannot be seen this way, which is why the
 container matters more than the warning.
 
 ## Completion markers (the harness dispatches on the last one the agent prints)
