@@ -45,6 +45,8 @@ set -uo pipefail
 SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 REPO_ROOT="$(dirname "$(dirname "$SCRIPT")")"
 cd "$REPO_ROOT" || exit 1
+# shellcheck source=backends.sh
+source "$(dirname "$SCRIPT")/backends.sh"
 
 usage_error() {
   echo "$*" >&2
@@ -58,7 +60,8 @@ MODEL=""
 DRY_RUN=0
 CONTINUOUS=0
 STOP_ON_PHASE=0                    # --stop-on-phase: halt after one milestone instead of rolling on
-PERM_FLAG=(--permission-mode auto) # default: supervised (classifier in the loop)
+UNATTENDED=0                       # --skip-permissions: no permission prompts (backends.sh)
+BACKEND=claude
 MAX_CONSEC=5                       # stop after this many consecutive hard failures
 LIMIT_WAIT="${LIMIT_WAIT:-1800}"   # seconds to wait out a usage/rate limit (default 30m)
 LIMIT_MAX="${LIMIT_MAX:-12}"       # consecutive limit waits before giving up (12 × 30m = 6h)
@@ -89,7 +92,7 @@ while [[ $# -gt 0 ]]; do
       MODEL="$2"
       shift 2
       ;;
-    --skip-permissions) PERM_FLAG=(--dangerously-skip-permissions) && shift ;;
+    --skip-permissions) UNATTENDED=1 && shift ;;
     --continuous) CONTINUOUS=1 && shift ;;
     --stop-on-phase) STOP_ON_PHASE=1 && shift ;;
     --dry-run) DRY_RUN=1 && shift ;;
@@ -142,9 +145,6 @@ if [[ -n "$cred_vars" ]]; then
   echo "   Run the loop where they are not set (loop/README.md \"Credentials\")." >&2
 fi
 
-MODEL_FLAG=()
-[[ -n "$MODEL" ]] && MODEL_FLAG=(--model "$MODEL")
-
 # Completion markers the agent emits (AGENTS.md §4).
 #   STOP_ALWAYS => halt even in --continuous mode. All three need a human: DONE
 #                  (goal reached), BLOCKED (stuck / boundary), and GATE_FAILED (a
@@ -177,15 +177,12 @@ stop_code() {
 # bash < 4.4 treats an empty array as unbound under `set -u`; ${a[@]+…} is the
 # portable spelling (stock macOS ships bash 3.2).
 echo ">> loop | repo=$REPO_ROOT | prompt=$PROMPT_FILE | max-iterations=$MAX_ITERS"
-echo ">> model=${MODEL:-<config default>} | perms=${PERM_FLAG[*]} | continuous=$CONTINUOUS | stop-on-phase=$STOP_ON_PHASE"
-echo ">> CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR:-<default>}"
-# A timer tool keeps a headless `claude -p` alive until the timer fires: an agent that
-# sets a "fallback" ScheduleWakeup while its reviewer runs idles for the whole delay
-# after its marker (measured: 16-50 min per iteration). Deny the timer tools.
-NO_TIMERS=(--disallowedTools=ScheduleWakeup,CronCreate)
+echo ">> model=${MODEL:-<config default>} | perms=$("${BACKEND}_perms") | continuous=$CONTINUOUS | stop-on-phase=$STOP_ON_PHASE"
+echo ">> $("${BACKEND}_describe")"
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo ">> --dry-run: would run up to $MAX_ITERS times:"
-  echo "   claude -p \"\$(cat $PROMPT_FILE)\" ${MODEL_FLAG[*]+"${MODEL_FLAG[*]}"} ${PERM_FLAG[*]} ${NO_TIMERS[*]}"
+  "${BACKEND}_argv" "$PROMPT_FILE"
+  echo "   ${AGENT_ARGV[*]}"
   echo "---- prompt ----"
   cat "$PROMPT_FILE"
   exit 0
@@ -206,13 +203,10 @@ else
   echo ">> WARN cannot open $LOCK_FILE — running without the single-instance guard." >&2
 fi
 
-command -v claude >/dev/null || {
-  echo "claude CLI not on PATH" >&2
-  exit 1
-}
+"${BACKEND}_check" || exit 1
 
 # The agent runs in the background so a signal to the harness reaches it: a
-# `$(claude …)` capture is never forwarded TERM/INT, and an agent orphaned by a
+# `$(agent …)` capture is never forwarded TERM/INT, and an agent orphaned by a
 # killed harness keeps acting with nobody watching — worst under
 # --skip-permissions.
 OUT_FILE="$(mktemp "${TMPDIR:-/tmp}/agent-loop.XXXXXX")" || exit 1
@@ -233,11 +227,11 @@ trap 'on_signal INT 130' INT
 trap 'on_signal HUP 129' HUP
 trap 'rm -f "$OUT_FILE"' EXIT
 
-run_agent() { # → sets $out and returns claude's exit code
+run_agent() { # → sets $out and returns the agent's exit code
+  "${BACKEND}_argv" "$PROMPT_FILE"
   # 9>&- : the agent (and anything it leaves running, e.g. a dev server) must not
   # inherit the lock, or the next loop would refuse to start.
-  claude -p "$(cat "$PROMPT_FILE")" ${MODEL_FLAG[@]+"${MODEL_FLAG[@]}"} "${PERM_FLAG[@]}" "${NO_TIMERS[@]}" \
-    >"$OUT_FILE" 2>&1 </dev/null 9>&- &
+  "${AGENT_ARGV[@]}" >"$OUT_FILE" 2>&1 </dev/null 9>&- &
   child=$!
   wait "$child"
   local rc=$?
@@ -252,10 +246,7 @@ for ((i = 1; i <= MAX_ITERS; i++)); do
   echo ""
   echo "╭─────────── iteration $i/$MAX_ITERS · $(date '+%Y-%m-%d %H:%M:%S %Z') ───────────╮"
 
-  # One fresh agent per iteration. Scope tools to what a step needs; widen only
-  # if you trust the run. `auto` keeps a classifier in the loop for safety;
-  # --skip-permissions removes it (unattended) — then the human-only boundary in
-  # AGENTS.md + the BLOCKED marker are the only guardrail.
+  # One fresh agent per iteration (permissions: backends.sh).
   out=""
   if ! run_agent; then
     echo "$out"
@@ -276,7 +267,7 @@ for ((i = 1; i <= MAX_ITERS; i++)); do
     limit_waits=0
     if [[ "$CONTINUOUS" -eq 1 ]]; then
       consec_fail=$((consec_fail + 1))
-      echo ">> claude exited non-zero (consecutive failures: $consec_fail/$MAX_CONSEC)."
+      echo ">> $BACKEND exited non-zero (consecutive failures: $consec_fail/$MAX_CONSEC)."
       if [[ $consec_fail -ge $MAX_CONSEC ]]; then
         echo ">> $MAX_CONSEC consecutive failures — stopping (likely auth/API/network)." >&2
         exit 1
@@ -284,7 +275,7 @@ for ((i = 1; i <= MAX_ITERS; i++)); do
       sleep $((FAIL_BACKOFF * consec_fail)) # linear backoff
       continue
     fi
-    echo ">> claude exited non-zero on iteration $i — stopping for review." >&2
+    echo ">> $BACKEND exited non-zero on iteration $i — stopping for review." >&2
     exit 1
   fi
   limit_waits=0

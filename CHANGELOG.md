@@ -3,6 +3,15 @@
 All notable changes to the `toolkit` plugin. Versions follow
 [Semantic Versioning](https://semver.org/); dates are YYYY-MM-DD.
 
+## [Unreleased]
+
+### Changed — agent-readiness `loop.sh`
+
+- **The agent CLI is started through `loop/backends.sh`.** Its argv, permission
+  flags and banner line moved out of `loop.sh` into sourced per-backend
+  functions; `loop.sh` still launches the command itself, so signals and the lock
+  behave as before. No change in behaviour.
+
 ## [1.3.1] - 2026-11-26
 
 ### Changed

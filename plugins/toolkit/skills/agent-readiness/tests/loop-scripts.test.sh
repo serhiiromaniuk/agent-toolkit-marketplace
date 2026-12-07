@@ -644,6 +644,7 @@ seqs DONE
 lp --dry-run
 eq "--dry-run runs nothing" "$? $(calls)" "0 0"
 check "…and prints the prompt" has "$LO" '---- prompt ----'
+check "…and the command it would run" has "$LO" 'claude -p "$(cat loop/PROMPT.md)" --permission-mode auto --disallowedTools=ScheduleWakeup,CronCreate'
 check "--help works from a subdirectory, without the shebang" \
   grep -qE '^loop/loop.sh — the bounded' <<<"$(cd "$L/tasks" && ../loop/loop.sh --help | head -1)"
 
